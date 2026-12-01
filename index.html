@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>卷證 AI 工作台</title>
+  <meta name="description" content="卷證 PDF 自動書籤與法律問答。PDF 全程留在瀏覽器，AI 呼叫經由你自己的 n8n 轉送。" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%E2%9A%96%EF%B8%8F%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true">⚖️</span>
+      <div>
+        <h1>卷證 AI 工作台</h1>
+        <p class="sub">PDF 不離開瀏覽器 · Claude 金鑰留在你的 n8n</p>
+      </div>
+    </div>
+    <nav class="tabs" role="tablist">
+      <button class="tab active" role="tab" data-tab="bookmark" aria-selected="true">📑 PDF 自動書籤</button>
+      <button class="tab" role="tab" data-tab="qa" aria-selected="false">💬 法律問答</button>
+    </nav>
+    <div class="topbar-actions">
+      <span id="conn-status" class="conn unknown" title="n8n 連線狀態">● 未測試</span>
+      <button id="btn-settings" class="btn ghost" type="button">⚙️ 設定</button>
+    </div>
+  </header>
+
+  <main>
+    <!-- ===================== 分頁 1：PDF 書籤 ===================== -->
+    <section id="tab-bookmark" class="panel active" role="tabpanel">
+      <div class="dropzone" id="dropzone" tabindex="0">
+        <input type="file" id="file-input" accept="application/pdf,.pdf" multiple hidden />
+        <div class="dz-inner">
+          <div class="dz-icon">📂</div>
+          <p><strong>拖放卷證 PDF 到這裡</strong>，或 <button type="button" class="link" id="btn-browse">選擇檔案</button>（可一次多檔）</p>
+          <p class="hint">系統會逐頁讀取文字（掃描頁改為縮圖），分批交由 Claude 判斷每份文件的起始頁與名稱，再把書籤寫回原檔。檔案本身不會上傳。</p>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <label class="field grow">
+          <span>補充提示（選填，會一併提供給 AI）</span>
+          <input type="text" id="hints" placeholder="例如：這是毒品案偵查卷，請把每份筆錄分開；附件請用第二層" />
+        </label>
+        <label class="check"><input type="checkbox" id="auto-download" checked /> 完成後自動下載並清除</label>
+        <button id="btn-start-all" class="btn primary" type="button" disabled>▶ 全部開始</button>
+        <button id="btn-clear-all" class="btn" type="button" disabled>🗑 全部清除</button>
+      </div>
+
+      <ul id="file-list" class="file-list" aria-live="polite"></ul>
+
+      <details class="help">
+        <summary>運作方式與隱私說明</summary>
+        <ol>
+          <li>瀏覽器用 pdf.js 讀取每一頁：有文字層就送文字；沒有（掃描影像）就渲染成 JPEG 縮圖。</li>
+          <li>每批約 15 頁，POST 到你設定的 n8n Webhook；n8n 用你本機保存的 Claude API 金鑰呼叫模型，回傳 JSON 書籤。</li>
+          <li>瀏覽器用 pdf-lib 把書籤寫進「原始檔案」（不重新壓縮、不改內容），產生新檔供下載。</li>
+          <li>下載後，網頁會立即從記憶體釋放該檔案；n8n 工作流也設定為不保存執行資料。關閉分頁即一切消失。</li>
+        </ol>
+      </details>
+    </section>
+
+    <!-- ===================== 分頁 2：法律問答 ===================== -->
+    <section id="tab-qa" class="panel" role="tabpanel" hidden>
+      <div class="chat">
+        <div id="chat-log" class="chat-log" aria-live="polite">
+          <div class="msg system">
+            <p>這裡可以詢問台灣法律問題（實體法、程序法、實務見解、書狀策略等）。回答由 Claude 透過你的 n8n 產生；對話紀錄只保存在這個分頁的記憶體中。</p>
+            <p class="hint">AI 可能引用錯誤的字號或已修正的條文，正式使用前請以全國法規資料庫與裁判書系統核對。</p>
+          </div>
+        </div>
+        <form id="chat-form" class="chat-form">
+          <textarea id="chat-input" rows="3" placeholder="輸入問題…（Enter 送出，Shift+Enter 換行）" required></textarea>
+          <div class="chat-actions">
+            <label class="check"><input type="checkbox" id="qa-web-search" /> 允許網路搜尋（需在 n8n 設定中啟用）</label>
+            <div class="grow"></div>
+            <button type="button" id="btn-new-chat" class="btn">🧹 新對話</button>
+            <button type="submit" id="btn-send" class="btn primary">送出 ↵</button>
+          </div>
+        </form>
+      </div>
+    </section>
+  </main>
+
+  <!-- ===================== 設定對話框 ===================== -->
+  <dialog id="settings-dialog">
+    <form method="dialog" class="settings-form" id="settings-form">
+      <h2>連線設定</h2>
+      <p class="hint">這些設定只存在你這台電腦的瀏覽器（localStorage）。</p>
+
+      <label class="field">
+        <span>n8n 網址</span>
+        <input type="url" id="s-baseUrl" placeholder="http://localhost:5678 或 https://n8n.你的網域.com" required />
+      </label>
+      <div class="row">
+        <label class="field grow">
+          <span>書籤 Webhook 路徑</span>
+          <input type="text" id="s-bookmarkPath" placeholder="webhook/pdf-bookmark" />
+        </label>
+        <label class="field grow">
+          <span>問答 Webhook 路徑</span>
+          <input type="text" id="s-qaPath" placeholder="webhook/legal-qa" />
+        </label>
+      </div>
+      <label class="field">
+        <span>存取密碼（需與 n8n「設定」節點的 accessToken 相同）</span>
+        <input type="password" id="s-token" autocomplete="off" />
+      </label>
+
+      <details>
+        <summary>進階：書籤辨識參數</summary>
+        <div class="row">
+          <label class="field grow"><span>每批頁數</span><input type="number" id="s-batchSize" min="1" max="60" /></label>
+          <label class="field grow"><span>同時批次數</span><input type="number" id="s-concurrency" min="1" max="6" /></label>
+          <label class="field grow">
+            <span>頁面內容模式</span>
+            <select id="s-mode">
+              <option value="auto">自動（有文字層用文字，否則縮圖）</option>
+              <option value="image">一律縮圖（版面資訊最完整，費用較高）</option>
+              <option value="text">一律文字（最便宜，掃描檔無效）</option>
+            </select>
+          </label>
+        </div>
+        <div class="row">
+          <label class="field grow"><span>縮圖長邊 (px)</span><input type="number" id="s-imageMaxSide" min="600" max="2400" step="100" /></label>
+          <label class="field grow"><span>JPEG 品質</span><input type="number" id="s-jpegQuality" min="0.3" max="0.95" step="0.05" /></label>
+          <label class="field grow"><span>文字門檻（字數）</span><input type="number" id="s-textThreshold" min="0" max="500" /></label>
+        </div>
+        <p class="hint">若 n8n 架在 Cloudflare Tunnel 後方（單一請求 100 秒上限），建議每批 8–10 頁。</p>
+      </details>
+
+      <div class="dialog-actions">
+        <button type="button" id="btn-test" class="btn">🔌 測試連線</button>
+        <span id="test-result" class="hint"></span>
+        <div class="grow"></div>
+        <button type="button" id="btn-cancel-settings" class="btn ghost">取消</button>
+        <button type="submit" class="btn primary">儲存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <footer class="foot">
+    <span>靜態網頁，可直接放在 GitHub Pages。</span>
+    <span>原始碼與 n8n 工作流請見專案 README。</span>
+  </footer>
+
+  <script src="vendor/pdf-lib.min.js"></script>
+  <script src="vendor/marked.umd.js"></script>
+  <script src="vendor/purify.min.js"></script>
+  <script type="module" src="assets/app.js"></script>
+</body>
+</html>

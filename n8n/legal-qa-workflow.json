@@ -1,0 +1,290 @@
+{
+  "name": "法律問答（Claude）",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "legal-qa",
+        "responseMode": "responseNode",
+        "options": {
+          "allowedOrigins": "*"
+        }
+      },
+      "id": "webhook-0015",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "wh-0016",
+      "notes": "把「Allowed Origins (CORS)」改成你的 GitHub Pages 網址（例如 https://你的帳號.github.io），避免其他網站呼叫。"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "asg-0017",
+              "name": "accessToken",
+              "value": "change-me",
+              "type": "string"
+            },
+            {
+              "id": "asg-0018",
+              "name": "model",
+              "value": "claude-opus-5-5",
+              "type": "string"
+            },
+            {
+              "id": "asg-0019",
+              "name": "effort",
+              "value": "medium",
+              "type": "string"
+            },
+            {
+              "id": "asg-0020",
+              "name": "maxTokens",
+              "value": 16000,
+              "type": "number"
+            },
+            {
+              "id": "asg-0021",
+              "name": "enableWebSearch",
+              "value": false,
+              "type": "boolean"
+            },
+            {
+              "id": "asg-0022",
+              "name": "webSearchMaxUses",
+              "value": 5,
+              "type": "number"
+            },
+            {
+              "id": "asg-0023",
+              "name": "maxHistoryMessages",
+              "value": 24,
+              "type": "number"
+            },
+            {
+              "id": "asg-0024",
+              "name": "enableFallbacks",
+              "value": true,
+              "type": "boolean"
+            },
+            {
+              "id": "asg-0025",
+              "name": "systemPromptExtra",
+              "value": "",
+              "type": "string"
+            }
+          ]
+        },
+        "includeOtherFields": true,
+        "options": {}
+      },
+      "id": "set-0026",
+      "name": "設定",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        240,
+        0
+      ],
+      "notes": "請在這裡修改 accessToken（存取密碼）、模型等參數。"
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst cfg = $('設定').first().json;\nconst req = $('Webhook').first().json;\nconst body = (req && req.body) || {};\nconst fail = (status, error, detail) => [{ json: { ok: false, status, error, detail } }];\n\nif (!cfg.accessToken || cfg.accessToken === 'change-me') {\n  return fail(500, 'n8n 尚未設定：請在「設定」節點把 accessToken 改成你自己的密碼');\n}\nif (String(body.token || '') !== String(cfg.accessToken)) {\n  return fail(401, '存取密碼錯誤');\n}\nconst headers = { 'anthropic-version': '2026-10-21', 'content-type': 'application/json' };\nif (cfg.enableFallbacks) headers['anthropic-beta'] = 'server-side-fallback-2026-07-01';\n\nif (body.ping) return [{ json: { ok: true, pong: true, service: 'legal-qa', model: cfg.model, webSearch: !!cfg.enableWebSearch } }];\n\nconst raw = Array.isArray(body.messages) ? body.messages : [];\n// 清理對話：只留 user / assistant、非空文字、合併連續同角色、最後一則必須是 user\nconst messages = [];\nfor (const m of raw) {\n  if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;\n  const text = typeof m.content === 'string' ? m.content.trim() : '';\n  if (!text) continue;\n  const last = messages[messages.length - 1];\n  if (last && last.role === m.role) last.content += '\\n\\n' + text;\n  else messages.push({ role: m.role, content: text });\n}\nwhile (messages.length && messages[0].role !== 'user') messages.shift();\nif (!messages.length || messages[messages.length - 1].role !== 'user') return fail(400, '沒有收到問題');\n\n// 控制長度：保留最近的對話，總字數不超過上限\nconst MAX_MESSAGES = Number(cfg.maxHistoryMessages) || 24;\nconst MAX_CHARS = 60000;\nlet trimmed = messages.slice(-MAX_MESSAGES);\nwhile (trimmed.length > 1 && trimmed.reduce((n, m) => n + m.content.length, 0) > MAX_CHARS) trimmed.shift();\nwhile (trimmed.length && trimmed[0].role !== 'user') trimmed.shift();\nif (trimmed.length && trimmed[trimmed.length - 1].content.length > MAX_CHARS) {\n  trimmed[trimmed.length - 1].content = trimmed[trimmed.length - 1].content.slice(0, MAX_CHARS);\n}\n\nlet system = \"你是一位熟悉中華民國（台灣）法律的資深法律研究助理，服務對象是執業律師與法律專業人員。請一律以繁體中文（台灣用語）回答。\\n\\n回答原則：\\n- 先釐清爭點，再依序說明：相關法條（引用條號與條文要旨）、實務見解（最高法院判決、決議、大法庭裁定、憲法法庭判決，附字號）、學說重點（如有必要）、涵攝分析、結論與可行建議。\\n- 法規會修正、見解會變動：對不確定的條號、字號或引文，明確標示「待查證」，絕對不要編造判決字號、條文內容或引文。\\n- 若問題事實不足以判斷，先條列需要補充的關鍵事實，再就可能情境分別分析。\\n- 回答要精簡有層次，善用 Markdown 標題與條列；避免冗長免責聲明，只在結尾以一行提醒：「以上為法律資訊整理，非正式法律意見，請以現行法規及裁判原文為準。」\\n- 若有提供網路搜尋工具，優先查詢全國法規資料庫（law.moj.gov.tw）、司法院裁判書系統（judgment.judicial.gov.tw）與憲法法庭網站，並在回答中附上來源連結。\";\nif (cfg.systemPromptExtra && String(cfg.systemPromptExtra).trim()) system += '\\n\\n' + String(cfg.systemPromptExtra).trim();\n\nconst request = {\n  model: cfg.model,\n  max_tokens: Number(cfg.maxTokens) || 16000,\n  system,\n  messages: trimmed,\n  output_config: { effort: cfg.effort || 'medium' },\n};\nconst wantSearch = cfg.enableWebSearch && !(body.options && body.options.web_search === false);\nif (wantSearch) {\n  request.tools = [{\n    type: 'web_search_20260209',\n    name: 'web_search',\n    max_uses: Number(cfg.webSearchMaxUses) || 5,\n    user_location: { type: 'approximate', country: 'TW', timezone: 'Asia/Taipei' },\n  }];\n}\nif (cfg.enableFallbacks) request.fallbacks = 'default';\n\nreturn [{ json: { ok: true, request, headers } }];\n"
+      },
+      "id": "code-0027",
+      "name": "組裝請求",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-0028",
+              "leftValue": "={{ $json.ok === true && !!$json.request }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-0029",
+      "name": "需要呼叫 Claude？",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        720,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "anthropicApi",
+        "sendHeaders": true,
+        "specifyHeaders": "json",
+        "jsonHeaders": "={{ JSON.stringify($json.headers) }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.request) }}",
+        "options": {
+          "timeout": 600000
+        }
+      },
+      "id": "http-0030",
+      "name": "呼叫 Claude API",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        960,
+        -120
+      ],
+      "onError": "continueRegularOutput",
+      "notes": "請在此節點選擇你的 Anthropic 憑證（Credential to connect with → Anthropic account）。金鑰只存在 n8n。"
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst item = $input.first().json;\nconst fail = (status, error, detail) => [{ json: { ok: false, status, error, detail } }];\n\nif (item.error) {\n  const e = item.error;\n  const msg = typeof e === 'string' ? e : (e.message || e.description || JSON.stringify(e));\n  return fail(502, 'Claude API 錯誤：' + msg, e);\n}\nif (item.ok === false) return [{ json: item }];\nconst resp = item;\nif (resp.type === 'error') {\n  return fail(502, 'Claude API 錯誤：' + (resp.error && resp.error.message ? resp.error.message : JSON.stringify(resp.error)), resp.error);\n}\nif (resp.stop_reason === 'refusal') {\n  const why = resp.stop_details && resp.stop_details.explanation ? '：' + resp.stop_details.explanation : '';\n  return fail(502, '模型基於安全政策拒絕處理此內容' + why);\n}\nconst blocks = Array.isArray(resp.content) ? resp.content : [];\nconst text = blocks.filter((b) => b.type === 'text').map((b) => b.text).join('');\nconst usage = resp.usage ? { input_tokens: resp.usage.input_tokens, output_tokens: resp.usage.output_tokens } : null;\n\n// 收集網路搜尋的引用來源\nconst sources = [];\nconst seen = new Set();\nfor (const b of blocks) {\n  if (b.type === 'text' && Array.isArray(b.citations)) {\n    for (const c of b.citations) {\n      if (c && c.url && !seen.has(c.url)) { seen.add(c.url); sources.push({ title: c.title || c.url, url: c.url }); }\n    }\n  }\n  if (b.type === 'web_search_tool_result' && Array.isArray(b.content)) {\n    for (const r of b.content) {\n      if (r && r.url && !seen.has(r.url)) { seen.add(r.url); sources.push({ title: r.title || r.url, url: r.url }); }\n    }\n  }\n}\nlet answer = text.trim();\nif (!answer) answer = '（模型沒有回傳文字內容，stop_reason=' + resp.stop_reason + '）';\nif (resp.stop_reason === 'max_tokens') answer += '\\n\\n> ⚠️ 回答因長度上限被截斷，可請模型「接續上文」。';\nif (resp.stop_reason === 'pause_turn') answer += '\\n\\n> ⚠️ 模型在搜尋過程中暫停，請再問一次或關閉網路搜尋。';\n\nreturn [{ json: { ok: true, answer, sources, model: resp.model, stop_reason: resp.stop_reason, usage } }];\n"
+      },
+      "id": "code-0031",
+      "name": "整理回應",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseCode": "={{ $json.ok === false ? ($json.status || 500) : 200 }}"
+        }
+      },
+      "id": "respond-0032",
+      "name": "回傳結果",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1440,
+        0
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "設定",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "設定": {
+      "main": [
+        [
+          {
+            "node": "組裝請求",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "組裝請求": {
+      "main": [
+        [
+          {
+            "node": "需要呼叫 Claude？",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "需要呼叫 Claude？": {
+      "main": [
+        [
+          {
+            "node": "呼叫 Claude API",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "回傳結果",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "呼叫 Claude API": {
+      "main": [
+        [
+          {
+            "node": "整理回應",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "整理回應": {
+      "main": [
+        [
+          {
+            "node": "回傳結果",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "none",
+    "saveManualExecutions": false,
+    "saveExecutionProgress": false
+  },
+  "active": false,
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}

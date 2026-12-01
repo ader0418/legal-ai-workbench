@@ -1,0 +1,266 @@
+{
+  "name": "卷證 PDF 自動書籤（Claude）",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "pdf-bookmark",
+        "responseMode": "responseNode",
+        "options": {
+          "allowedOrigins": "*"
+        }
+      },
+      "id": "webhook-0001",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "wh-0002",
+      "notes": "把「Allowed Origins (CORS)」改成你的 GitHub Pages 網址（例如 https://你的帳號.github.io），避免其他網站呼叫。"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "asg-0003",
+              "name": "accessToken",
+              "value": "change-me",
+              "type": "string"
+            },
+            {
+              "id": "asg-0004",
+              "name": "model",
+              "value": "claude-opus-5-5",
+              "type": "string"
+            },
+            {
+              "id": "asg-0005",
+              "name": "effort",
+              "value": "medium",
+              "type": "string"
+            },
+            {
+              "id": "asg-0006",
+              "name": "maxTokens",
+              "value": 8000,
+              "type": "number"
+            },
+            {
+              "id": "asg-0007",
+              "name": "enableFallbacks",
+              "value": true,
+              "type": "boolean"
+            }
+          ]
+        },
+        "includeOtherFields": true,
+        "options": {}
+      },
+      "id": "set-0008",
+      "name": "設定",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        240,
+        0
+      ],
+      "notes": "請在這裡修改 accessToken（存取密碼）、模型等參數。"
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst cfg = $('設定').first().json;\nconst req = $('Webhook').first().json;\nconst body = (req && req.body) || {};\nconst fail = (status, error, detail) => [{ json: { ok: false, status, error, detail } }];\n\nif (!cfg.accessToken || cfg.accessToken === 'change-me') {\n  return fail(500, 'n8n 尚未設定：請在「設定」節點把 accessToken 改成你自己的密碼');\n}\nif (String(body.token || '') !== String(cfg.accessToken)) {\n  return fail(401, '存取密碼錯誤');\n}\nconst headers = { 'anthropic-version': '2026-10-21', 'content-type': 'application/json' };\nif (cfg.enableFallbacks) headers['anthropic-beta'] = 'server-side-fallback-2026-07-01';\n\nif (body.ping) return [{ json: { ok: true, pong: true, service: 'pdf-bookmark', model: cfg.model } }];\n\nconst pages = Array.isArray(body.pages) ? body.pages : [];\nif (!pages.length) return fail(400, '沒有收到任何頁面資料');\nif (pages.length > 80) return fail(400, '單批頁數過多（上限 80 頁）');\n\nconst batch = body.batch || {};\nconst total = Number(body.total_pages) || pages[pages.length - 1].page;\nconst contextCount = Number(batch.context_pages) || 0;\n\nconst content = [];\nlet intro = '檔名：' + (body.file_name || '(未提供)') + '\\n全文件共 ' + total + ' 頁。';\nintro += '本批要處理的是第 ' + batch.start_page + ' 至 ' + batch.end_page + ' 頁。';\nif (contextCount) intro += '最前面 ' + contextCount + ' 頁是上一批的最後幾頁（上下文頁），只供判斷文件是否延續，不要為它們建立書籤。';\ncontent.push({ type: 'text', text: intro });\n\nif (Array.isArray(body.previous_bookmarks) && body.previous_bookmarks.length) {\n  const lines = body.previous_bookmarks.map((b) => '第 ' + b.page + ' 頁　L' + b.level + '　' + b.title);\n  content.push({ type: 'text', text: '先前批次已辨識出的書籤（最後幾筆，供延續判斷）：\\n' + lines.join('\\n') });\n}\nif (body.hints && String(body.hints).trim()) {\n  content.push({ type: 'text', text: '使用者補充說明：' + String(body.hints).trim().slice(0, 2000) });\n}\n\nfor (const p of pages) {\n  const tag = p.context ? '（上下文頁，勿建書籤）' : '';\n  if (p.kind === 'image' && p.data) {\n    content.push({ type: 'text', text: '=== 第 ' + p.page + ' 頁 ===' + tag + '（掃描影像）' + (p.text ? '\\nOCR 文字：' + String(p.text).slice(0, 1500) : '') });\n    content.push({ type: 'image', source: { type: 'base64', media_type: p.media_type || 'image/jpeg', data: p.data } });\n  } else {\n    const txt = (p.text && String(p.text).trim()) ? String(p.text).slice(0, 8000) : '(空白頁或無文字)';\n    content.push({ type: 'text', text: '=== 第 ' + p.page + ' 頁 ===' + tag + '\\n' + txt });\n  }\n}\ncontent.push({ type: 'text', text: '請找出本批（第 ' + batch.start_page + ' 至 ' + batch.end_page + ' 頁）中每一份文件的起始頁並輸出書籤 JSON。' });\n\nconst request = {\n  model: cfg.model,\n  max_tokens: Number(cfg.maxTokens) || 8000,\n  system: \"你是台灣法律事務所的卷證整理助理。使用者會「分批」提供一份法院或檢察署卷宗 PDF 的頁面內容（文字層或掃描影像）。你的任務是找出每一份獨立文件的「起始頁」，為它建立書籤。\\n\\n判斷原則：\\n1. 一份文件通常以標題、機關名稱、文號／案號、日期開頭。常見文件：起訴書、聲請簡易判決處刑書、不起訴處分書、緩起訴處分書、刑事判決、民事判決、裁定、調查筆錄／警詢筆錄、偵訊筆錄、訊問筆錄、準備程序筆錄、審判筆錄、勘驗筆錄、搜索扣押筆錄、扣押物品目錄表、鑑定報告、診斷證明書、通聯紀錄、監視器翻拍照片、現場照片、函文、陳報狀、答辯狀、聲請狀、告訴狀、上訴狀、證據清單、前案紀錄表、戶籍資料、送達證書、報到單、收據、契約、對話紀錄截圖、卷宗目錄、卷面。\\n2. 文件的續頁（接續上一頁的內容、同一份筆錄的後續問答、頁碼連續的同一文件）不要建立書籤。\\n3. 卷宗的「目錄」「卷面」「分隔頁」可以建立書籤。\\n4. 標題格式：「文件種類－關鍵識別資訊（日期）」。例如「警詢筆錄－王○○（113.03.05）」、「起訴書－北檢 113 年度偵字第 1234 號」、「診斷證明書－臺大醫院（113.02.01）」。日期以民國年表示；缺少的資訊就省略，絕對不要編造。人名依原文呈現。\\n5. level：1 = 獨立文件；2 = 該文件的附件、附表、附圖、照片或明確的次段落；3 = 更細的子項。附件要放在它所屬文件之後。\\n6. 一頁若同時是上一份文件的結尾與下一份文件的開頭，以新文件為準建立書籤。\\n7. 影像模糊、空白頁或無法判斷時，不要建立書籤，也不要猜測。\\n8. 「上下文頁」（標示為上一批的頁面）只用來判斷文件是否延續，不要為它們建立書籤。\\n9. page 必須使用每頁標頭「=== 第 X 頁 ===」中的絕對頁碼，而不是批次內的相對位置。\\n10. 只輸出符合指定 JSON 格式的結果，不要加任何說明。\",\n  messages: [{ role: 'user', content }],\n  output_config: {\n    effort: cfg.effort || 'medium',\n    format: { type: 'json_schema', schema: {\"type\":\"object\",\"properties\":{\"bookmarks\":{\"type\":\"array\",\"description\":\"本批次中每一份文件起始頁的書籤\",\"items\":{\"type\":\"object\",\"properties\":{\"page\":{\"type\":\"integer\",\"description\":\"絕對頁碼（1 起算）\"},\"title\":{\"type\":\"string\",\"description\":\"書籤名稱\"},\"level\":{\"type\":\"integer\",\"description\":\"1、2 或 3\"}},\"required\":[\"page\",\"title\",\"level\"],\"additionalProperties\":false}}},\"required\":[\"bookmarks\"],\"additionalProperties\":false} },\n  },\n};\nif (cfg.enableFallbacks) request.fallbacks = 'default';\n\nreturn [{ json: { ok: true, request, headers, meta: { file_name: body.file_name, batch } } }];\n"
+      },
+      "id": "code-0009",
+      "name": "組裝請求",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-0010",
+              "leftValue": "={{ $json.ok === true && !!$json.request }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-0011",
+      "name": "需要呼叫 Claude？",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        720,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "anthropicApi",
+        "sendHeaders": true,
+        "specifyHeaders": "json",
+        "jsonHeaders": "={{ JSON.stringify($json.headers) }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.request) }}",
+        "options": {
+          "timeout": 600000
+        }
+      },
+      "id": "http-0012",
+      "name": "呼叫 Claude API",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        960,
+        -120
+      ],
+      "onError": "continueRegularOutput",
+      "notes": "請在此節點選擇你的 Anthropic 憑證（Credential to connect with → Anthropic account）。金鑰只存在 n8n。"
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst item = $input.first().json;\nconst fail = (status, error, detail) => [{ json: { ok: false, status, error, detail } }];\n\nif (item.error) {\n  const e = item.error;\n  const msg = typeof e === 'string' ? e : (e.message || e.description || JSON.stringify(e));\n  return fail(502, 'Claude API 錯誤：' + msg, e);\n}\nif (item.ok === false) return [{ json: item }];\nconst resp = item;\nif (resp.type === 'error') {\n  return fail(502, 'Claude API 錯誤：' + (resp.error && resp.error.message ? resp.error.message : JSON.stringify(resp.error)), resp.error);\n}\nif (resp.stop_reason === 'refusal') {\n  const why = resp.stop_details && resp.stop_details.explanation ? '：' + resp.stop_details.explanation : '';\n  return fail(502, '模型基於安全政策拒絕處理此內容' + why);\n}\nconst blocks = Array.isArray(resp.content) ? resp.content : [];\nconst text = blocks.filter((b) => b.type === 'text').map((b) => b.text).join('');\nconst usage = resp.usage ? { input_tokens: resp.usage.input_tokens, output_tokens: resp.usage.output_tokens } : null;\n\nlet parsed = null;\ntry {\n  parsed = JSON.parse(text);\n} catch (e) {\n  const m = text.match(/\\{[\\s\\S]*\\}/);\n  if (m) { try { parsed = JSON.parse(m[0]); } catch (e2) { parsed = null; } }\n}\nif (!parsed || !Array.isArray(parsed.bookmarks)) {\n  return fail(502, '無法解析模型輸出為書籤 JSON', text.slice(0, 1000));\n}\nconst bookmarks = parsed.bookmarks\n  .map((b) => ({ page: Math.round(Number(b.page)), title: String(b.title || '').trim(), level: Math.min(3, Math.max(1, Math.round(Number(b.level) || 1))) }))\n  .filter((b) => Number.isFinite(b.page) && b.page > 0 && b.title);\n\nreturn [{ json: {\n  ok: true,\n  bookmarks,\n  model: resp.model,\n  stop_reason: resp.stop_reason,\n  truncated: resp.stop_reason === 'max_tokens',\n  usage,\n} }];\n"
+      },
+      "id": "code-0013",
+      "name": "整理回應",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseCode": "={{ $json.ok === false ? ($json.status || 500) : 200 }}"
+        }
+      },
+      "id": "respond-0014",
+      "name": "回傳結果",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1440,
+        0
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "設定",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "設定": {
+      "main": [
+        [
+          {
+            "node": "組裝請求",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "組裝請求": {
+      "main": [
+        [
+          {
+            "node": "需要呼叫 Claude？",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "需要呼叫 Claude？": {
+      "main": [
+        [
+          {
+            "node": "呼叫 Claude API",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "回傳結果",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "呼叫 Claude API": {
+      "main": [
+        [
+          {
+            "node": "整理回應",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "整理回應": {
+      "main": [
+        [
+          {
+            "node": "回傳結果",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "none",
+    "saveManualExecutions": false,
+    "saveExecutionProgress": false
+  },
+  "active": false,
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}
